@@ -1,17 +1,13 @@
 import logging
-import os
 from contextlib import asynccontextmanager
-from typing import Any, Dict, List, Optional
 
-from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi import Depends, FastAPI, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.responses import JSONResponse
-from fastapi.staticfiles import StaticFiles
-from sqlalchemy.exc import SQLAlchemyError
 
 from config import settings
-from database import Base, engine, init_db, get_db
+from database import init_db, check_db_health
 from auth import models, schemas, router as auth_router
 from auth.dependencies import get_current_user
 
@@ -21,13 +17,17 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Startup: Initialize database
-    try:
-        init_db()
-        logger.info("Database initialization complete")
-    except Exception as e:
-        logger.error(f"Failed to initialize database: {str(e)}")
-        raise
+    # Startup: Initialize database (graceful failure - app can start without DB)
+    logger.info("Initializing database connection...")
+    success, error_msg = init_db(raise_on_error=False)
+    
+    if success:
+        logger.info("✓ Database initialization complete - connection validated and tables ready")
+    else:
+        logger.error("✗ Database initialization failed - application will start but database features will be unavailable")
+        logger.error(f"  Error details: {error_msg}")
+        logger.error("  Please check your DATABASE_URL configuration and ensure Supabase credentials are correct.")
+        logger.error("  The application will continue to run, but database-dependent endpoints will return errors.")
     
     yield  # App runs here
     
@@ -91,22 +91,22 @@ async def root():
 @app.get("/health", tags=["Health"])
 async def health_check():
     """Health check endpoint for load balancers and monitoring"""
-    try:
-        # Test database connection
-        with get_db() as db:
-            db.execute("SELECT 1")
-        
+    # Use engine-level check (lightweight, no session overhead)
+    db_healthy = check_db_health()
+    
+    if db_healthy:
         return {
             "status": "healthy",
             "version": settings.VERSION,
             "database": "connected",
         }
-    except Exception as e:
-        logger.error(f"Health check failed: {str(e)}")
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Service unavailable - database connection failed"
-        )
+    else:
+        return {
+            "status": "degraded",
+            "version": settings.VERSION,
+            "database": "disconnected",
+            "message": "Application is running but database is unavailable"
+        }
 
 # Protected endpoint example
 @app.get(f"{settings.API_V1_STR}/me", response_model=schemas.UserResponse, tags=["Users"])
